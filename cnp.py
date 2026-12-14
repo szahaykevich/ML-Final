@@ -41,6 +41,7 @@ class CNP(keras.Model):
         y_std=1.0,
         representation_dim=64,
         min_variance=1e-2,
+        attention_scale=5.0,
     ):
         super().__init__()
 
@@ -59,6 +60,9 @@ class CNP(keras.Model):
         if not np.isfinite(min_variance) or min_variance <= 0:
             raise ValueError("min_variance must be finite and positive.")
 
+        if not np.isfinite(attention_scale) or attention_scale <= 0:
+            raise ValueError("Attention scale must be finite and positive.")
+        self.attention_scale = float(attention_scale)
         self.n_features = int(n_features)
         self.min_variance = float(min_variance)
 
@@ -76,10 +80,19 @@ class CNP(keras.Model):
             trainable=False,
         )
 
+        # Save validation-fitted prediction adjustments with the checkpoint.
+        self.residual_weight = self.add_weight(
+            name="residual_weight", shape=(), initializer="zeros", trainable=False
+        )
+        self.std_scale = self.add_weight(
+            name="std_scale", shape=(), initializer="ones", trainable=False
+        )
+
         self.encoder = _mlp((128, 128), representation_dim)
         self.decoder = _mlp((128, 64), 2)
 
     def call(self, inputs, training=False):
+        """Return raw network outputs. Use predict() for calibrated inference."""
         context_x, context_y, target_x = [
             tf.cast(value, tf.float32) for value in inputs
         ]
@@ -89,6 +102,8 @@ class CNP(keras.Model):
             (context_y, ("B", "C", 1)),
             (target_x, ("B", "T", self.n_features)),
         ])
+        tf.debugging.assert_non_negative(context_x)
+        tf.debugging.assert_non_negative(target_x)
         tf.debugging.assert_positive(tf.shape(context_x)[1])
         tf.debugging.assert_positive(tf.shape(target_x)[1])
 
@@ -118,7 +133,7 @@ class CNP(keras.Model):
         similarity = tf.math.divide_no_nan(dot, denominator)
 
         # Similarity-weighted context aggregation
-        weights = tf.nn.softmax(similarity * 5.0, axis=-1)
+        weights = tf.nn.softmax(similarity * self.attention_scale, axis=-1)
         representation = tf.matmul(weights, encoded)
 
         # Similarity-weighted average of observed pCMC values
@@ -164,7 +179,7 @@ class CNP(keras.Model):
         return mean, std
 
 
-def create_cnp(n_features, y_train, representation_dim=64):
+def create_cnp(n_features, y_train, representation_dim=64, attention_scale=5.0):
     """Create and build a CNP using training-only target scaling.
 
     This initializes weights; it does not train the model.
@@ -187,6 +202,7 @@ def create_cnp(n_features, y_train, representation_dim=64):
         y_mean=float(y_train.mean()),
         y_std=scale,
         representation_dim=representation_dim,
+        attention_scale=attention_scale,
     )
 
     # Build all layers so weights can be saved or loaded immediately.
@@ -207,8 +223,13 @@ def gaussian_nll(y_true, mean, std):
     std = tf.cast(std, mean.dtype)
     y_true = tf.cast(y_true, mean.dtype)
 
+    tf.debugging.assert_positive(tf.size(mean))
+    for tensor in (y_true, std):
+        tf.debugging.assert_equal(tf.rank(tensor), tf.rank(mean))
     tf.debugging.assert_equal(tf.shape(y_true), tf.shape(mean))
     tf.debugging.assert_equal(tf.shape(std), tf.shape(mean))
+    for tensor in (y_true, mean, std):
+        tf.debugging.assert_all_finite(tensor, "NLL inputs must be finite.")
     tf.debugging.assert_positive(std)
 
     return tf.reduce_mean(
@@ -262,11 +283,26 @@ def _prepare_inputs(context_x, context_y, target_x):
     if not all(np.isfinite(a).all() for a in (xc, yc, xt)):
         raise ValueError("Inputs must be finite.")
 
+    if np.any(xc < 0) or np.any(xt < 0):
+        raise ValueError("Fingerprints must be nonnegative.")
     return (xc, yc, xt), single
 
 
+def local_residual(model, inputs):
+    """Transfer observed errors mainly to very similar fingerprints."""
+    xc, yc, xt = inputs
+    fitted, _ = model((xc, yc, xc), training=False)
+    dot = xt @ xc.swapaxes(-1, -2)
+    denom = (xt**2).sum(-1, keepdims=True) + (xc**2).sum(-1)[:, None, :] - dot
+    similarity = np.divide(dot, denom, out=np.zeros_like(dot), where=denom > 0)
+    # Keep the correction small when no close neighbor is available.
+    weights = similarity**4
+    weights /= np.maximum(1.0, weights.sum(-1, keepdims=True))
+    return (weights @ (yc - fitted.numpy()))[..., 0]
+
+
 def predict(model, context_x, context_y, target_x):
-    """Return NumPy mean and STANDARD DEVIATION in pCMC units.
+    """Return calibrated NumPy mean and standard deviation in pCMC units.
 
     With 2D fingerprint inputs:
         returns two arrays shaped (n_target,).
@@ -282,7 +318,9 @@ def predict(model, context_x, context_y, target_x):
 
     mean, std = model(inputs, training=False)
     mean = mean.numpy()[..., 0]
-    std = std.numpy()[..., 0]
+    std = std.numpy()[..., 0] * model.std_scale.numpy()
+    if model.residual_weight.numpy() > 0:
+        mean += model.residual_weight.numpy() * local_residual(model, inputs)
 
     if single:
         return mean[0], std[0]
@@ -391,10 +429,7 @@ def evaluate_context_sensitivity(
     A small effect alone does not prove failed context learning.
     No model weights are updated.
     """
-    if (
-        not isinstance(n_shuffles, (int, np.integer))
-        or n_shuffles < 1
-    ):
+    if not positive_integer(n_shuffles):
         raise ValueError(
             "n_shuffles must be a positive integer."
         )
@@ -449,12 +484,33 @@ def evaluate_context_sensitivity(
         "mean_abs_std_change": float(np.mean(std_changes)),
     }
 
+
+def fingerprint_ids(X):
+    """Group rows with identical fingerprints without changing their order."""
+    return np.unique(X, axis=0, return_inverse=True)[1].ravel()
+
+
+def positive_integer(value):
+    """Reject booleans, fractional counts and empty samples."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool) and value > 0
+
+
 def evaluate_context_sizes(
     model, X, y, context_sizes=(5, 10, 15, 20, 25),
     n_trials=30, seed=42
 ):
+    """Compare nested contexts on the same fingerprint-disjoint targets."""
+    context_sizes = tuple(context_sizes)
+    if not context_sizes or not all(positive_integer(n) for n in context_sizes):
+        raise ValueError("Context sizes must be positive integers.")
+    if not positive_integer(n_trials):
+        raise ValueError("Trial count must be a positive integer.")
     rng = np.random.default_rng(seed)
+    X = np.asarray(X)
     y = np.asarray(y).reshape(-1)
+    if X.ndim != 2 or len(X) != len(y) or not np.isfinite(y).all():
+        raise ValueError("Provide one label per fingerprint.")
+    groups = fingerprint_ids(X)
     results = []
 
     max_context = max(context_sizes)
@@ -468,6 +524,9 @@ def evaluate_context_sizes(
 
         context_pool = indices[:max_context]
         targets = indices[max_context:]
+        targets = targets[~np.isin(groups[targets], groups[context_pool])]
+        if not len(targets):
+            raise ValueError("No independent targets remain.")
 
         for size in context_sizes:
 

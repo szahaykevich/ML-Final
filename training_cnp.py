@@ -6,18 +6,28 @@ from tensorflow import keras
 
 from cnp import (
     create_cnp,
+    fingerprint_ids,
+    local_residual,
+    positive_integer,
     gaussian_nll,
     evaluate_cnp,
     evaluate_context_sensitivity,
 )
 
 
-def sample_episode(X, y, rng, batch_size=1, n_context=None):
+def sample_episode(X, y, rng, batch_size=1, n_context=None, groups=None):
     """Disjoint context/target sets from the same pCMC dataset."""
     if n_context is None:
         n_context = int(rng.integers(5, 26))
 
     n_target = 20
+
+    if not positive_integer(n_context) or not positive_integer(batch_size):
+        raise ValueError("Batch and context sizes must be positive integers.")
+    if len(X) != len(y) or len(X) < n_context + n_target:
+        raise ValueError("Insufficient aligned molecules for this episode.")
+    if groups is None:
+        groups = fingerprint_ids(X)
 
     indices = np.stack([
         rng.choice(
@@ -25,6 +35,17 @@ def sample_episode(X, y, rng, batch_size=1, n_context=None):
         )
         for _ in range(batch_size)
     ])
+
+    # Replace only conflicting targets, keeping the sampled context intact.
+    for row in indices:
+        context, targets = row[:n_context], row[n_context:]
+        overlap = np.isin(groups[targets], groups[context])
+        if overlap.any():
+            available = ~np.isin(groups, groups[context])
+            available[targets] = False
+            targets[overlap] = rng.choice(
+                np.flatnonzero(available), overlap.sum(), replace=False
+            )
 
     x, labels = X[indices], y[indices]
 
@@ -38,6 +59,7 @@ def sample_episode(X, y, rng, batch_size=1, n_context=None):
 
 
 def validation_scores(model, episodes):
+    """Average the fixed validation episodes."""
     scores = [
         evaluate_cnp(model, *inputs, target_y)
         for inputs, target_y in episodes
@@ -52,6 +74,22 @@ def validation_scores(model, episodes):
     return float(nll), float(rmse)
 
 
+def calibrate(model, episodes):
+    """Fit a bounded residual correction and uncertainty scale on validation only."""
+    errors, corrections = [], []
+    for inputs, targets in episodes:
+        mean, std = model(inputs, training=False)
+        errors.append(((targets - mean.numpy()) / std.numpy()).ravel())
+        corrections.append((local_residual(model, inputs) / std.numpy()[..., 0]).ravel())
+
+    # Least squares in standardized units, followed by Gaussian NLL scaling.
+    error, delta = np.concatenate(errors), np.concatenate(corrections)
+    weight = np.clip((error @ delta) / max(delta @ delta, 1e-12), 0, 1)
+    scale = np.sqrt(np.mean((error - weight * delta)**2))
+    model.residual_weight.assign(weight)
+    model.std_scale.assign(max(scale, 1e-6))
+
+
 def train_cnp(
     X_train,
     y_train,
@@ -61,6 +99,7 @@ def train_cnp(
     batch_size=4,
     weights_path="cnp_pcmc.weights.h5",
     seed=42,
+    attention_scale=5.0,
 ):
     """Return the best CNP and its training history."""
     X_train = np.asarray(X_train, dtype=np.float32)
@@ -96,7 +135,9 @@ def train_cnp(
     ):
         raise ValueError("Data must be finite.")
 
-    if steps < 1 or batch_size < 1:
+    if np.any(X_train < 0) or np.any(X_val < 0):
+        raise ValueError("Fingerprints must be nonnegative.")
+    if not positive_integer(steps) or not positive_integer(batch_size):
         raise ValueError(
             "steps and batch_size must be positive."
         )
@@ -107,7 +148,9 @@ def train_cnp(
     val_rng = np.random.default_rng(seed + 2)
 
     # The model handles scaling using training labels only.
-    model = create_cnp(X_train.shape[1], y_train)
+    train_groups = fingerprint_ids(X_train)
+    val_groups = fingerprint_ids(X_val)
+    model = create_cnp(X_train.shape[1], y_train, attention_scale=attention_scale)
 
     optimizer = keras.optimizers.AdamW(
         learning_rate=1e-4,
@@ -147,6 +190,7 @@ def train_cnp(
             X_val,
             y_val,
             val_rng,
+            groups=val_groups,
             n_context=5 * (i % 5 + 1),
         )
         for i in range(25)
@@ -173,11 +217,11 @@ def train_cnp(
         "val_rmse": initial_rmse
     }]
 
-    model.save_weights(weights_path)
+    checkpoints = [(initial_nll, model.get_weights())]
 
     for step in range(1, steps + 1):
         inputs, target_y = sample_episode(
-            X_train, y_train, train_rng, batch_size
+            X_train, y_train, train_rng, batch_size, groups=train_groups
         )
 
         loss = train_step(inputs, target_y)
@@ -206,23 +250,34 @@ def train_cnp(
             f"Val RMSE={val_rmse:.4f}"
         )
 
+        checkpoints.append((val_nll, model.get_weights()))
+        checkpoints.sort(key=lambda item: item[0])
+        checkpoints = checkpoints[:5]
         if val_nll < best_nll:
             best_nll = val_nll
             best_step = step
 
-            model.save_weights(weights_path)
             waiting = 0
 
         else:
             waiting += 1
 
-            # Stop after 10 validation checks without improvement.
+            # Stop after 20 validation checks without improvement.
             if waiting >= 20:
                 print("Early stopping.")
                 break
 
-    # Restore the best checkpoint.
-    model.load_weights(weights_path)
+    # Use the average only if it improves validation likelihood.
+    model.set_weights([np.mean(values, axis=0)
+                       for values in zip(*(weights for _, weights in checkpoints))])
+    averaged = validation_scores(model, val_episodes)[0] < best_nll
+    if not averaged:
+        model.set_weights(checkpoints[0][1])
+    calibrate(model, val_episodes)
+    model.save_weights(weights_path)
+    model.averaged_checkpoints = averaged
+    print("Averaged checkpoints:", averaged)
+    print("Calibrated NLL and RMSE:", validation_scores(model, val_episodes))
 
     print(
         f"Best checkpoint: step {best_step}, "
