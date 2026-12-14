@@ -18,6 +18,8 @@ from cnp import (
 
 CONTEXT_SIZES = (5, 10, 15, 20, 25)
 TARGETS = 20
+FOLDS = 3
+MIN_ROWS = max(CONTEXT_SIZES) + TARGETS
 
 
 def _labels(y, rows):
@@ -29,7 +31,7 @@ def _labels(y, rows):
 
 
 def sample_episode(X, y, rng, batch_size=1, n_context=None, groups=None):
-    """Disjoint context/target sets from the same pCMC dataset."""
+    """Sample contexts and targets with no shared fingerprints."""
     if n_context is None:
         n_context = int(rng.integers(5, 26))
 
@@ -42,16 +44,12 @@ def sample_episode(X, y, rng, batch_size=1, n_context=None, groups=None):
         raise ValueError("Batch and context sizes must be positive integers.")
     if len(X) < n_context + TARGETS:
         raise ValueError("Insufficient aligned molecules for this episode.")
-    if groups is None:
-        groups = fingerprint_ids(X)
-    groups = np.asarray(groups)
+    groups = fingerprint_ids(X) if groups is None else np.asarray(groups)
     if groups.shape != (len(X),):
         raise ValueError("Expected one group ID per fingerprint.")
 
     indices = np.stack([
-        rng.choice(
-            len(X), n_context + TARGETS, replace=False
-        )
+        rng.choice(len(X), n_context + TARGETS, replace=False)
         for _ in range(batch_size)
     ])
 
@@ -68,15 +66,8 @@ def sample_episode(X, y, rng, batch_size=1, n_context=None, groups=None):
                 np.flatnonzero(available), overlap.sum(), replace=False
             )
 
-    x, labels = X[indices], y[indices]
-
-    inputs = (
-        x[:, :n_context],
-        labels[:, :n_context],
-        x[:, n_context:],
-    )
-
-    return inputs, labels[:, n_context:]
+    context, targets = indices[:, :n_context], indices[:, n_context:]
+    return (X[context], y[context], X[targets]), y[targets]
 
 
 def _episodes(X, y, rng, repeats):
@@ -90,11 +81,14 @@ def _episodes(X, y, rng, repeats):
 
 def validation_scores(model, episodes):
     """Average the fixed validation episodes."""
-    # Batch equal-length contexts and skip unused ranking metrics.
+    batches = {}
+    for inputs, targets in episodes:
+        size = inputs[0].shape[1]
+        batches.setdefault(size, []).append((*inputs, targets))
+
     errors, deviations = [], []
-    for size in sorted({inputs[0].shape[1] for inputs, _ in episodes}):
-        batch = [(*inputs, targets) for inputs, targets in episodes if inputs[0].shape[1] == size]
-        xc, yc, xt, targets = (np.concatenate(items) for items in zip(*batch))
+    for size in sorted(batches):
+        xc, yc, xt, targets = map(np.concatenate, zip(*batches[size]))
         mu, std = predict(model, xc, yc, xt)
         errors.extend((targets[..., 0].astype(float) - mu).ravel())
         deviations.extend(std.ravel())
@@ -119,40 +113,35 @@ def _train_step(model):
 
     @tf.function(reduce_retracing=True)
     def train_step(inputs, target_y):
+        """Check the loss and gradients before updating weights."""
         with tf.GradientTape() as tape:
             mean, std = model(inputs, training=True)
             loss = gaussian_nll(target_y, mean, std)
 
-        tf.debugging.assert_all_finite(
-            loss, "Non-finite training loss."
-        )
-
-        gradients = tape.gradient(
-            loss, model.trainable_variables
-        )
-
+        tf.debugging.assert_all_finite(loss, "Non-finite training loss.")
+        gradients = tape.gradient(loss, model.trainable_variables)
         if any(g is None for g in gradients):
-            raise RuntimeError(
-                "A model variable is disconnected from the loss."
-            )
+            raise RuntimeError("A model variable is disconnected from the loss.")
 
-        gradients = [
-            tf.debugging.check_numerics(g, "Non-finite CNP gradient")
-            for g in gradients
-        ]
-        optimizer.apply_gradients(
-            zip(gradients, model.trainable_variables)
-        )
-
+        gradients = [tf.debugging.check_numerics(g, "Non-finite CNP gradient")
+                     for g in gradients]
+        optimizer.apply_gradients(zip(gradients, model.trainable_variables))
         return loss
 
     return train_step
 
 
-def calibrate(model, X, y, groups, selected_steps, seed, batch_size):
+def _average_weights(checkpoints):
+    """Average corresponding layers across checkpoints."""
+    return [np.mean(layer, axis=0) for layer in zip(*checkpoints)]
+
+
+def calibrate(model, X, y, groups, selected_steps, seed, batch_size, folds=None):
     """Estimate corrections from out-of-fold predictions on training data."""
     errors, corrections = [], []
-    for fold, (fit, held) in enumerate(GroupKFold(n_splits=3).split(X, groups=groups)):
+    if folds is None:
+        folds = GroupKFold(n_splits=FOLDS).split(X, groups=groups)
+    for fold, (fit, held) in enumerate(folds):
         # Match observations per training molecule, not raw update counts.
         schedule = {round(step * len(fit) / len(X)) for step in selected_steps}
         keras.utils.set_random_seed(seed + 10 + fold)
@@ -165,7 +154,7 @@ def calibrate(model, X, y, groups, selected_steps, seed, batch_size):
             update(*sample_episode(features, labels, rng, batch_size, groups=ids))
             if step in schedule:
                 weights.append(network.get_weights())
-        network.set_weights([np.mean(layer, axis=0) for layer in zip(*weights)])
+        network.set_weights(_average_weights(weights))
 
         episodes = _episodes(X[held], y[held], np.random.default_rng(seed + 30 + fold), 10)
         for inputs, targets in episodes:
@@ -209,26 +198,14 @@ def train_cnp(
 
     y_train = _labels(y_train, len(X_train)).astype(np.float32)
     y_val = _labels(y_val, len(X_val)).astype(np.float32)
-    if not positive_integer(patience) or not positive_integer(check_every):
-        raise ValueError("Patience and validation interval must be positive integers.")
-
-    if min(len(X_train), len(X_val)) < 45:
-        raise ValueError(
-            "Each split needs at least 45 molecules."
-        )
-
-    if not all(
-        np.isfinite(a).all()
-        for a in (X_train, y_train, X_val, y_val)
-    ):
+    if not all(positive_integer(n) for n in (steps, batch_size, patience, check_every)):
+        raise ValueError("Training counts must be positive integers.")
+    if min(len(X_train), len(X_val)) < MIN_ROWS:
+        raise ValueError(f"Each split needs at least {MIN_ROWS} molecules.")
+    if not all(np.isfinite(a).all() for a in (X_train, y_train, X_val, y_val)):
         raise ValueError("Data must be finite.")
-
     if np.any(X_train < 0) or np.any(X_val < 0):
         raise ValueError("Fingerprints must be nonnegative.")
-    if not positive_integer(steps) or not positive_integer(batch_size):
-        raise ValueError(
-            "steps and batch_size must be positive."
-        )
 
     keras.utils.set_random_seed(seed)
 
@@ -236,27 +213,20 @@ def train_cnp(
     val_rng = np.random.default_rng(seed + 2)
 
     train_groups = fingerprint_ids(X_train)
-    if len(np.unique(train_groups)) < 3:
+    if len(np.unique(train_groups)) < FOLDS:
         raise ValueError("Cross-fitting requires at least three fingerprint groups.")
-    for fit, held in GroupKFold(n_splits=3).split(X_train, groups=train_groups):
-        if min(len(fit), len(held)) < TARGETS + max(CONTEXT_SIZES):
+    folds = list(GroupKFold(n_splits=FOLDS).split(X_train, groups=train_groups))
+    for fit, held in folds:
+        if min(len(fit), len(held)) < MIN_ROWS:
             raise ValueError("Each calibration fold needs at least 45 molecules.")
     model = create_cnp(X_train.shape[1], y_train, attention_scale=attention_scale)
     train_step = _train_step(model)
 
     # These fixed episodes select checkpoints, never calibration parameters.
     val_episodes = _episodes(X_val, y_val, val_rng, 5)
-    initial_nll, initial_rmse = validation_scores(
-        model, val_episodes
-    )
+    initial_nll, initial_rmse = validation_scores(model, val_episodes)
+    print(f"Before training: NLL={initial_nll:.4f}, RMSE={initial_rmse:.4f}")
 
-    print(
-        f"Before training: NLL={initial_nll:.4f}, "
-        f"RMSE={initial_rmse:.4f}"
-    )
-
-    best_nll = initial_nll
-    best_step = 0
     waiting = 0
     losses = []
 
@@ -280,9 +250,7 @@ def train_cnp(
         if step != 1 and step % check_every != 0 and step != steps:
             continue
 
-        val_nll, val_rmse = validation_scores(
-            model, val_episodes
-        )
+        val_nll, val_rmse = validation_scores(model, val_episodes)
         train_nll = float(np.mean(losses))
         losses.clear()
 
@@ -300,31 +268,23 @@ def train_cnp(
             f"Val RMSE={val_rmse:.4f}"
         )
 
+        waiting = 0 if val_nll < checkpoints[0][0] else waiting + 1
         if len(checkpoints) < 5 or val_nll < checkpoints[-1][0]:
             checkpoints.append((val_nll, step, model.get_weights()))
             checkpoints.sort(key=lambda item: item[0])
             checkpoints = checkpoints[:5]
-        if val_nll < best_nll:
-            best_nll = val_nll
-            best_step = step
+        if waiting >= patience:
+            print("Early stopping.")
+            break
 
-            waiting = 0
-
-        else:
-            waiting += 1
-
-            if waiting >= patience:
-                print("Early stopping.")
-                break
-
-    # Use the average only if it improves validation likelihood.
-    model.set_weights([np.mean(values, axis=0)
-                       for values in zip(*(weights for _, _, weights in checkpoints))])
+    # Keep the average only if it beats the best individual checkpoint.
+    best_nll, best_step, best_weights = checkpoints[0]
+    model.set_weights(_average_weights([item[2] for item in checkpoints]))
     averaged = validation_scores(model, val_episodes)[0] < best_nll
     if not averaged:
-        model.set_weights(checkpoints[0][2])
+        model.set_weights(best_weights)
     selected = [item[1] for item in checkpoints] if averaged else [best_step]
-    calibrate(model, X_train, y_train, train_groups, selected, seed, batch_size)
+    calibrate(model, X_train, y_train, train_groups, selected, seed, batch_size, folds)
     model.save_weights(weights_path)
     model.averaged_checkpoints = averaged
     final_nll, final_rmse = validation_scores(model, val_episodes)
@@ -337,7 +297,7 @@ def train_cnp(
     ]
     model.training_summary = {
         "fit_rows": len(X_train),
-        "calibration_folds": 3,
+        "calibration_folds": FOLDS,
         "best_single_step": best_step,
         "selected_steps": selected,
         "final_val_nll": final_nll,
