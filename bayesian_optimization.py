@@ -10,12 +10,13 @@ import numpy as np
 from scipy.stats import norm
 from sklearn.exceptions import ConvergenceWarning
 
+from gaussian_process import N_RESTARTS, predict_latent
+
 
 SPLIT = "val"
 INITIAL_SIZES = [5, 10, 15, 20]
 N_TRIALS = 30
 TOTAL_BUDGET = 25
-N_RESTARTS = 5
 XI = 0.01
 BASE_SEED = 0
 
@@ -64,26 +65,6 @@ def expected_improvement(mu, sigma, y_observed, xi=0.01):
     )
 
     return np.maximum(ei, 0.0)
-
-
-def predict_latent(gp, X, y_fit):
-    """Remove WhiteKernel observation noise for latent-function GP EI."""
-    mu, observation_std = gp.predict(X, return_std=True)
-
-    y_scale = float(np.std(y_fit)) if gp.normalize_y else 1.0
-    if y_scale == 0:
-        y_scale = 1.0
-
-    # Matches the GP module: signal_kernel + WhiteKernel.
-    noise_variance = (
-        gp.kernel_.k2.noise_level * y_scale ** 2
-    )
-
-    variance = np.maximum(
-        observation_std ** 2 - noise_variance, 0.0
-    )
-
-    return mu, np.sqrt(variance)
 
 
 def get_split(prep, split):
@@ -135,15 +116,23 @@ def run_experiment(
     include_historical_gp=INCLUDE_HISTORICAL_GP,
     verbose=True,
     surrogate_group="all",
+    gp_uncertainty="observation",
+    fixed_pool_noise=False,
 ):
     """Run paired trials using a CNP trained or loaded by main.
 
+    Observation EI targets measured pCMC, matching the finite pool scores.
+    Latent EI excludes fitted white noise. For small pool-only fits,
+    fixed_pool_noise holds noise at its initial standardized variance.
     Historical training molecules are outside the candidate pool.
     The budget includes initial pool observations.
     CNP timing excludes offline training.
     """
     if surrogate_group not in ("all", "gp", "cnp"):
         raise ValueError("Choose all, gp, or cnp.")
+
+    if gp_uncertainty not in ("observation", "latent"):
+        raise ValueError("gp_uncertainty must be 'observation' or 'latent'.")
 
     use_gp = surrogate_group in ("all", "gp")
     use_cnp = surrogate_group in ("all", "cnp")
@@ -320,6 +309,12 @@ def run_experiment(
                 for name, factory in factories.items()
             }
 
+            # Optional stabilization when few labels are available to estimate noise.
+            if fixed_pool_noise:
+                for name, gp in gp_models.items():
+                    if not name.endswith("(historical)"):
+                        gp.kernel.set_params(k2__noise_level_bounds="fixed")
+
             for step in range(total_budget - n_initial):
                 for name in methods:
                     print(
@@ -386,10 +381,11 @@ def run_experiment(
                                 start = time.perf_counter()
 
                                 gp.fit(X_fit, y_fit)
-                                mu, sigma = gp.predict(
-                                    X_pool[remaining],
-                                    return_std=True
-                                )
+                                candidates = X_pool[remaining]
+                                if gp_uncertainty == "latent":
+                                    mu, sigma = predict_latent(gp, candidates)
+                                else:
+                                    mu, sigma = gp.predict(candidates, return_std=True)
 
                                 elapsed = (
                                     time.perf_counter() - start

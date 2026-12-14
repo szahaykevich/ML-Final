@@ -25,28 +25,31 @@ from sklearn.utils.validation import (
 )
 
 
-# ---------------------------------------------------------
-# Tanimoto kernel
-# ---------------------------------------------------------
+N_RESTARTS = 0
+
 
 class TanimotoKernel(Kernel):
     """Tanimoto similarity for nonnegative fingerprints or count vectors."""
 
     def __init__(self):
-        pass
+        """Declare the empty parameter list required by scikit-learn."""
+        super().__init__()
+
+    @staticmethod
+    def _validate(X):
+        """Check fingerprint values before computing similarities."""
+        X = check_array(X, dtype=float)
+        if np.any(X < 0):
+            raise ValueError("Tanimoto inputs must be nonnegative.")
+        return X
 
     def __call__(self, X, Y=None, eval_gradient=False):
         if eval_gradient and Y is not None:
             raise ValueError("Kernel gradients require Y=None.")
 
         # Convert before multiplication to prevent integer overflow.
-        X = check_array(X, dtype=float)
-        Y = X if Y is None else check_array(Y, dtype=float)
-
-        if np.any(X < 0) or np.any(Y < 0):
-            raise ValueError(
-                "Tanimoto inputs must be nonnegative."
-            )
+        X = self._validate(X)
+        Y = X if Y is None else self._validate(Y)
 
         dot = X @ Y.T
 
@@ -72,18 +75,14 @@ class TanimotoKernel(Kernel):
         return K
 
     def diag(self, X):
-        X = check_array(X, dtype=float)
+        X = self._validate(X)
         return np.ones(X.shape[0])
 
     def is_stationary(self):
         return False
 
 
-# ---------------------------------------------------------
-# GP surrogate models
-# ---------------------------------------------------------
-
-def create_gp1(n_restarts_optimizer=5, random_state=42):
+def create_gp1(n_restarts_optimizer=N_RESTARTS, random_state=42):
     """Create an unfitted RBF GP surrogate."""
 
     kernel = (
@@ -110,7 +109,7 @@ def create_gp1(n_restarts_optimizer=5, random_state=42):
     )
 
 
-def create_gp2(n_restarts_optimizer=5, random_state=42):
+def create_gp2(n_restarts_optimizer=N_RESTARTS, random_state=42):
     """Create an unfitted Tanimoto GP surrogate."""
 
     kernel = (
@@ -134,71 +133,16 @@ def create_gp2(n_restarts_optimizer=5, random_state=42):
     )
 
 
-# ---------------------------------------------------------
-# Predictions for Bayesian optimization
-# ---------------------------------------------------------
-
-def predict_latent(gp, X, y_fit):
-    """
-    Return predictive mean and latent standard deviation for GP-based BO.
-
-    gp:
-        A fitted model created by create_gp1 or create_gp2.
-
-    X:
-        Candidate fingerprints.
-
-    y_fit:
-        The exact target vector used in the GP's latest fit.
-        Include historical labels if they were included in that fit.
-
-    Observation noise is removed from the returned standard deviation.
-    Both outputs remain in the original pCMC units.
-    """
+def predict_latent(gp, X):
+    """Return the fitted GP mean and noise-free standard deviation in pCMC units."""
     check_is_fitted(gp, "kernel_")
+    mu, observation_std = gp.predict(X, return_std=True)
 
-    y_fit = np.asarray(y_fit, dtype=float).reshape(-1)
+    # Use the normalization from fit, so callers cannot pass mismatched labels.
+    scale = np.asarray(gp._y_train_std).item() if gp.normalize_y else 1.0
+    noise_variance = gp.kernel_.k2.noise_level * scale**2
+    return mu, np.sqrt(np.maximum(observation_std**2 - noise_variance, 0.0))
 
-    if (
-        len(y_fit) != len(gp.X_train_)
-        or not np.isfinite(y_fit).all()
-    ):
-        raise ValueError(
-            "y_fit must match the targets used to fit this GP."
-        )
-
-    mu, observation_std = gp.predict(
-        X,
-        return_std=True,
-    )
-
-    # WhiteKernel noise is expressed in standardized target units
-    # when normalize_y=True. Convert it back to original units.
-    y_scale = (
-        float(np.std(y_fit))
-        if gp.normalize_y
-        else 1.0
-    )
-
-    if y_scale == 0.0:
-        y_scale = 1.0
-
-    noise_variance = (
-        gp.kernel_.k2.noise_level * y_scale**2
-    )
-
-    latent_variance = np.maximum(
-        observation_std**2 - noise_variance,
-        0.0,
-    )
-
-    return mu, np.sqrt(latent_variance)
-
-
-# ---------------------------------------------------------
-# GP evaluation functions
-# These are defined here but only run when explicitly called.
-# ---------------------------------------------------------
 
 def evaluate_gp(gp, X_eval, y_eval):
     """

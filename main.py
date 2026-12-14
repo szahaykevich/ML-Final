@@ -23,7 +23,9 @@ BO_SETTINGS = {
     "initial_sizes": [5],
     "n_trials": 5,
     "total_budget": 25,
-    "restarts": 0,
+    "restarts": bo.N_RESTARTS,
+    "gp_uncertainty": "observation",  # Score measured pCMC in the candidate pool.
+    "fixed_pool_noise": False,  # Set True to hold small-sample noise at 0.01.
     "xi": 0.01,
     "base_seed": 0,
     "include_historical_gp": True,
