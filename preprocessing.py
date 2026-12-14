@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from rdkit import Chem
 from rdkit.Chem import rdFingerprintGenerator
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit
 
 
 def make_fingerprints(smiles):
@@ -23,9 +23,10 @@ def make_fingerprints(smiles):
     )
 
 
-def report_fingerprint_collisions(X, y):
-    """Report identical fingerprints and groups with conflicting pCMC values."""
+def fingerprint_groups(X, y):
+    """Assign one ID per distinct fingerprint and report conflicting labels."""
     _, inverse, counts = np.unique(X, axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.ravel()
     repeated = np.flatnonzero(counts > 1)
     conflicting = sum(np.ptp(y[inverse == i]) > 1e-6 for i in repeated)
 
@@ -33,6 +34,20 @@ def report_fingerprint_collisions(X, y):
     print("Unique fingerprints:", len(counts))
     print("Identical fingerprint groups:", len(repeated))
     print("Groups with different pCMC values:", conflicting)
+
+    return inverse
+
+
+def grouped_split(groups):
+    """Keep identical fingerprints together in roughly 70/15/15 partitions."""
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.30, random_state=42)
+    train, held_out = next(splitter.split(groups, groups=groups))
+
+    # The second split returns positions relative to the held-out rows.
+    remaining = groups[held_out]
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.50, random_state=42)
+    val, test = next(splitter.split(remaining, groups=remaining))
+    return train, held_out[val], held_out[test]
 
 
 # Check molecule identities before splitting the dataset.
@@ -44,15 +59,18 @@ smiles = df["canonical_SMILES"].to_numpy()
 X = make_fingerprints(smiles)
 y = df["pCMC"].to_numpy(dtype=float)
 assert np.isfinite(y).all(), "Invalid pCMC values detected"
-report_fingerprint_collisions(X, y)
+groups = fingerprint_groups(X, y)
+train, val, test = grouped_split(groups)
 
-# Keep features, targets and SMILES aligned in the 70/15/15 split.
-X_train, X_temp, y_train, y_temp, smiles_train, smiles_temp = train_test_split(
-    X, y, smiles, test_size=0.30, random_state=42
-)
-X_val, X_test, y_val, y_test, smiles_val, smiles_test = train_test_split(
-    X_temp, y_temp, smiles_temp, test_size=0.50, random_state=42
-)
+# Use the same row indices for all models and evaluation outputs.
+X_train, X_val, X_test = X[train], X[val], X[test]
+y_train, y_val, y_test = y[train], y[val], y[test]
+smiles_train, smiles_val, smiles_test = smiles[train], smiles[val], smiles[test]
+
+if sum(len(np.unique(groups[idx])) for idx in (train, val, test)) != len(np.unique(groups)):
+    raise ValueError("Fingerprint overlap across data splits.")
+
+print("Train / validation / test rows:", len(train), len(val), len(test))
 
 # Save the same splits for the evaluation notebook.
 os.makedirs("data", exist_ok=True)

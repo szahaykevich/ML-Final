@@ -10,7 +10,7 @@ import bayesian_optimization as bo
 
 TRAIN_CNP = True
 SPLIT = "test"  # Use "val" while choosing settings.
-OUTPUT_DIR = Path("results/count_cnp")
+OUTPUT_DIR = Path("results/count_cnp_grouped")
 WEIGHTS_PATH = str(OUTPUT_DIR / "cnp_pcmc.weights.h5")
 
 TRAINING_SETTINGS = {
