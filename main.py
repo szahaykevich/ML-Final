@@ -51,18 +51,18 @@ FINAL_SETTINGS = {**BO_SETTINGS, "initial_sizes": [5, 10, 15, 20], "n_trials": 3
 
 
 def digest(path):
-    """Identify the exact contents of a saved file."""
+    """Hash a file to detect changes."""
     return sha256(path.read_bytes()).hexdigest()
 
 
 def save(path, value):
-    """Create a new result file without replacing existing results."""
+    """Save results without overwriting an existing file."""
     with path.open("xb") as stream:
         pickle.dump(value, stream)
 
 
 def data_id(data):
-    """Fingerprint all features, labels and molecule IDs in split order."""
+    """Hash the ordered features, labels and SMILES for all splits."""
     key = sha256()
     for name, values in sorted(vars(data).items()):
         key.update(str((name, values.shape, values.dtype)).encode())
@@ -72,8 +72,10 @@ def data_id(data):
 
 
 def load_run(run=None):
-    """Verify a completed run before loading its checkpoint or evaluating it."""
-    folder = OUTPUT_DIR / ((OUTPUT_DIR / "latest.txt").read_text().strip() if run is None else run)
+    """Verify all files in a named run or the latest completed run."""
+    if run is None:
+        run = (OUTPUT_DIR / "latest.txt").read_text().strip()
+    folder = OUTPUT_DIR / run
     manifest = json.loads((folder / "manifest.json").read_text())
     for filename, expected in manifest["files"].items():
         if digest(folder / filename) != expected:
@@ -84,12 +86,12 @@ def load_run(run=None):
 
 
 def prepare_model(data, folder, identity):
-    """Train a fresh model or verify and load a compatible checkpoint."""
-    from cnp import create_cnp
-    from training_cnp import train_cnp
+    """Train or restore the CNP and save its run metadata."""
 
     weights = folder / WEIGHTS
     if TRAIN_CNP:
+        from training_cnp import train_cnp
+
         start = perf_counter()
         model, history = train_cnp(
             data.X_train, data.y_train, data.X_val, data.y_val,
@@ -109,11 +111,13 @@ def prepare_model(data, folder, identity):
         }
         source = None
     else:
+        from cnp import create_cnp
+
         source, info, _ = load_run(SOURCE_RUN)
         if info["identity"] != identity or info["settings"] != TRAINING_SETTINGS:
             raise ValueError("Checkpoint data, CNP code or training settings differ.")
         model = create_cnp(data.X_train.shape[1], data.y_train,
-                           attention_scale=info["settings"]["attention_scale"])
+                           attention_scale=TRAINING_SETTINGS["attention_scale"])
         model.load_weights(info["weights_path"])
         shutil.copyfile(info["weights_path"], weights)
     info["weights_path"] = str(weights)
@@ -122,24 +126,26 @@ def prepare_model(data, folder, identity):
 
 
 def gp_results(data, dataset, settings):
-    """Reuse only matching GP runs, including their paired random baseline."""
+    """Load verified GP and random results or run both baselines."""
     key = {
         "data": dataset, "settings": settings,
         "code": [digest(Path(module.__file__)) for module in (bo, gaussian_process)],
         "versions": [np.__version__, scipy.__version__, sklearn.__version__],
     }
-    filename = f"gp_results_{SPLIT}.pkl"
     if REUSE_GP:
         for record in OUTPUT_DIR.glob("*/gp.json"):
             cached = json.loads(record.read_text())
-            path = record.parent / filename
-            if cached["key"] == key and path.is_file() and digest(path) == cached["hash"]:
-                return pickle.loads(path.read_bytes()), key, record.parent.name
+            path = record.parent / f"gp_results_{SPLIT}.pkl"
+            if cached["key"] != key or not path.is_file():
+                continue
+            content = path.read_bytes()
+            if sha256(content).hexdigest() == cached["hash"]:
+                return pickle.loads(content), key, record.parent.name
     return bo.run_experiment(data, surrogate_group="gp", **settings), key, None
 
 
 def main():
-    """Run one split, preserving the original checkpoint for paired evaluation."""
+    """Run one split and save the paired results for evaluation."""
     start = perf_counter()
     if SPLIT not in ("val", "test"):
         raise ValueError("Choose val or test.")
@@ -165,8 +171,10 @@ def main():
     times["gp_cache_load" if reused else "gp_and_random"] = perf_counter() - stage
     gp_path = folder / f"gp_results_{SPLIT}.pkl"
     save(gp_path, gp)
-    (folder / "gp.json").write_text(json.dumps({"key": key, "hash": digest(gp_path)}))
+    cache = {"key": key, "hash": digest(gp_path)}
+    (folder / "gp.json").write_text(json.dumps(cache))
 
+    # Random search already ran with the GP baselines.
     stage = perf_counter()
     neural = bo.run_experiment(data, model, surrogate_group="cnp",
                                include_random=False, **settings)
@@ -188,11 +196,12 @@ def main():
             previous["cnp_training"] = info
             save(folder / paired, previous)
 
-    files = {path.name: digest(path) for path in folder.iterdir()}
+    files = {p.name: cache["hash"] if p == gp_path else digest(p) for p in folder.iterdir()}
     times["total_before_plot"] = perf_counter() - start
     manifest = {"files": files, "seconds": times, "gp_source": reused,
                 "checkpoint_source": source.name if source else None}
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    # Publish the run only after all files have been saved.
     pointer = folder / "latest.tmp"
     pointer.write_text(folder.name)
     pointer.replace(OUTPUT_DIR / "latest.txt")
