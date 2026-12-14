@@ -1,4 +1,14 @@
-"""Fingerprint CNP architecture, prediction, loss, and evaluation helpers."""
+"""Conditional Neural Process for molecular pCMC prediction.
+
+Following Garnelo et al. (2018), we encode each observed fingerprint-pCMC
+pair, aggregate the encodings independently of context order, and decode
+a Gaussian prediction for each target. Training minimizes Gaussian negative
+log-likelihood. We replace the paper's mean pooling with target-specific
+Tanimoto weights and add a local residual correction at inference.
+
+Garnelo, M., et al. (2018). Conditional Neural Processes. ICML, PMLR 80, 1704-1713.
+https://proceedings.mlr.press/v80/garnelo18a.html
+"""
 
 import numpy as np
 import tensorflow as tf
