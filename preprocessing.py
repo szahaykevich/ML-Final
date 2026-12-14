@@ -1,6 +1,7 @@
 """Prepare SurfPro2 fingerprints and pCMC splits for training and optimization."""
 
-import os
+from types import SimpleNamespace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -50,39 +51,37 @@ def grouped_split(groups):
     return train, held_out[val], held_out[test]
 
 
-# Check molecule identities before splitting the dataset.
-df = pd.read_csv("surfpro2_cleaned.csv", usecols=["canonical_SMILES", "pCMC"])
-assert df["canonical_SMILES"].notna().all(), "Missing SMILES detected"
-assert df["canonical_SMILES"].is_unique, "Duplicate canonical SMILES detected"
+def prepare_data():
+    """Build the grouped splits only when requested."""
+    # Check molecule identities before splitting the dataset.
+    df = pd.read_csv("surfpro2_cleaned.csv", usecols=["canonical_SMILES", "pCMC"])
+    assert df["canonical_SMILES"].notna().all(), "Missing SMILES detected"
+    assert df["canonical_SMILES"].is_unique, "Duplicate canonical SMILES detected"
 
-smiles = df["canonical_SMILES"].to_numpy()
-X = make_fingerprints(smiles)
-y = df["pCMC"].to_numpy(dtype=float)
-assert np.isfinite(y).all(), "Invalid pCMC values detected"
-groups = fingerprint_groups(X, y)
-train, val, test = grouped_split(groups)
+    smiles = df["canonical_SMILES"].to_numpy()
+    X = make_fingerprints(smiles)
+    y = df["pCMC"].to_numpy(dtype=float)
+    assert np.isfinite(y).all(), "Invalid pCMC values detected"
+    groups = fingerprint_groups(X, y)
+    train, val, test = grouped_split(groups)
 
-# Use the same row indices for all models and evaluation outputs.
-X_train, X_val, X_test = X[train], X[val], X[test]
-y_train, y_val, y_test = y[train], y[val], y[test]
-smiles_train, smiles_val, smiles_test = smiles[train], smiles[val], smiles[test]
+    # Use the same row indices for all models and evaluation outputs.
+    X_train, X_val, X_test = X[train], X[val], X[test]
+    y_train, y_val, y_test = y[train], y[val], y[test]
+    smiles_train, smiles_val, smiles_test = smiles[train], smiles[val], smiles[test]
 
-if sum(len(np.unique(groups[idx])) for idx in (train, val, test)) != len(np.unique(groups)):
-    raise ValueError("Fingerprint overlap across data splits.")
+    if sum(len(np.unique(groups[idx])) for idx in (train, val, test)) != len(np.unique(groups)):
+        raise ValueError("Fingerprint overlap across data splits.")
 
-print("Train / validation / test rows:", len(train), len(val), len(test))
+    print("Train / validation / test rows:", len(train), len(val), len(test))
 
-# Save the same splits for the evaluation notebook.
-os.makedirs("data", exist_ok=True)
-np.savez(
-    "data/preprocessed_data.npz",
-    X_train=X_train,
-    X_val=X_val,
-    X_test=X_test,
-    y_train=y_train,
-    y_val=y_val,
-    y_test=y_test,
-    smiles_train=smiles_train,
-    smiles_val=smiles_val,
-    smiles_test=smiles_test,
-)
+    return SimpleNamespace(
+        X_train=X_train, X_val=X_val, X_test=X_test,
+        y_train=y_train, y_val=y_val, y_test=y_test,
+        smiles_train=smiles_train, smiles_val=smiles_val, smiles_test=smiles_test,
+    )
+
+
+if __name__ == "__main__":
+    Path("data").mkdir(exist_ok=True)
+    np.savez("data/preprocessed_data.npz", **vars(prepare_data()))

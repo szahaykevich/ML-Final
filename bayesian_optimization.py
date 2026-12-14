@@ -118,6 +118,7 @@ def run_experiment(
     surrogate_group="all",
     gp_uncertainty="observation",
     fixed_pool_noise=False,
+    include_random=True,
 ):
     """Run paired trials using a CNP trained or loaded by main.
 
@@ -224,7 +225,8 @@ def run_experiment(
     if use_cnp:
         methods.append("CNP")
 
-    methods.append("Random search")
+    if include_random:
+        methods.append("Random search")
 
     # Separate RNG streams preserve paired comparisons.
     seed_codes = {

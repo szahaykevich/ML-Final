@@ -311,8 +311,7 @@ def train_cnp(
 
 
 if __name__ == "__main__":
-    from preprocessing import X_train, y_train, X_val, y_val
+    from preprocessing import prepare_data
 
-    model, history = train_cnp(
-        X_train, y_train, X_val, y_val
-    )
+    data = prepare_data()
+    model, history = train_cnp(data.X_train, data.y_train, data.X_val, data.y_val)
