@@ -10,11 +10,13 @@ import bayesian_optimization as bo
 
 TRAIN_CNP = True
 SPLIT = "test"  # Use "val" while choosing settings.
-OUTPUT_DIR = Path("results/cnp_calibrated")
+OUTPUT_DIR = Path("results/cnp_train_calibration")
 WEIGHTS_PATH = str(OUTPUT_DIR / "cnp_pcmc.weights.h5")
 
 TRAINING_SETTINGS = {
     "steps": 20_000,
+    "patience": 20,
+    "check_every": 20,
     "attention_scale": 5.0,
     "batch_size": 4,
     "seed": 42,
@@ -68,6 +70,10 @@ def main():
 
         training_info = {
             "history": history,
+            "summary": {
+                **cnp_model.training_summary,
+                "selected_steps": list(cnp_model.training_summary["selected_steps"]),
+            },
             "averaged_checkpoints": cnp_model.averaged_checkpoints,
             "residual_weight": float(cnp_model.residual_weight.numpy()),
             "std_scale": float(cnp_model.std_scale.numpy()),
