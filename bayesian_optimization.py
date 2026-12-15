@@ -5,13 +5,14 @@ For small EI use the log-domain approach of Ament et al. (2023), arXiv:2310.2070
 """
 
 from collections import Counter
-import time
+from itertools import combinations
 import re
-from scipy.special import erfcx
+import time
 import warnings
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy.special import erfcx
 from scipy.stats import norm
 from sklearn.exceptions import ConvergenceWarning
 
@@ -57,22 +58,13 @@ def expected_improvement(mu, sigma, y_observed, xi=XI, *, log=False):
     """Return EI for maximizing measured pCMC, optionally on a log scale."""
     mu, sigma, y_observed = map(_vector, (mu, sigma, y_observed))
     if mu.shape != sigma.shape:
-        raise ValueError(
-            "Prediction means and standard deviations must align."
-        )
+        raise ValueError("Prediction means and standard deviations must align.")
 
-    if not all(
-        np.isfinite(a).all()
-        for a in (mu, sigma, y_observed)
-    ):
-        raise ValueError(
-            "Predictions and observed labels must be finite."
-        )
+    if not all(np.isfinite(a).all() for a in (mu, sigma, y_observed)):
+        raise ValueError("Predictions and observed labels must be finite.")
 
-    if np.any(sigma < 0) or len(y_observed) == 0:
-        raise ValueError(
-            "Provide nonnegative SDs and at least one observation."
-        )
+    if np.any(sigma < 0):
+        raise ValueError("Standard deviations must be nonnegative.")
 
     _margin(xi)
 
@@ -102,6 +94,7 @@ def expected_improvement(mu, sigma, y_observed, xi=XI, *, log=False):
     moderate = t < 1e4
     u = t[moderate]
     correction[moderate] = np.log1p(-u * np.sqrt(np.pi / 2) * erfcx(u / np.sqrt(2)))
+    # Use the leading tail term when direct subtraction loses precision.
     correction[~moderate] = -2 * np.log(t[~moderate])
     scores[tail] = np.log(sigma[tail]) + norm.logpdf(t) + correction
     return scores
@@ -112,30 +105,17 @@ def get_split(prep, split):
     X = np.asarray(getattr(prep, f"X_{split}"), dtype=float)
     y = _vector(getattr(prep, f"y_{split}"))
 
-    if (
-        X.ndim != 2
-        or X.shape[1] == 0
-        or len(X) != len(y)
-        or len(y) == 0
-    ):
-        raise ValueError(
-            f"Invalid feature/target shapes for {split}."
-        )
+    if X.ndim != 2 or X.shape[1] == 0 or len(X) != len(y):
+        raise ValueError(f"Invalid feature/target shapes for {split}.")
 
     if not np.isfinite(X).all() or not np.isfinite(y).all():
-        raise ValueError(
-            f"Nonfinite features or pCMC values in {split}."
-        )
+        raise ValueError(f"Nonfinite features or pCMC values in {split}.")
 
     if np.any(X < 0):
-        raise ValueError(
-            "Morgan fingerprints must be nonnegative."
-        )
+        raise ValueError("Morgan fingerprints must be nonnegative.")
 
     if np.any(np.sum(X, axis=1) == 0):
-        raise ValueError(
-            f"All-zero fingerprint found in {split}."
-        )
+        raise ValueError(f"All-zero fingerprint found in {split}.")
 
     return X, y
 
@@ -172,6 +152,7 @@ def _trial(name, initial, budget, X, y, rng, predict_fn, xi, verbose):
     """Run one method without exposing unqueried labels to its predictor."""
     chosen = np.empty(budget, dtype=int)
     chosen[:len(initial)] = initial
+    # Exclude queried rows while retaining distinct molecules with identical features.
     available = np.ones(len(X), dtype=bool)
     available[initial] = False
     fits, seconds, acquisition = [], [], []
@@ -249,9 +230,7 @@ def run_experiment(
             raise ValueError("Pass the trained CNP model.")
 
     if split not in ("val", "test"):
-        raise ValueError(
-            "Choose 'val' for development or 'test' for evaluation."
-        )
+        raise ValueError("Choose 'val' for development or 'test' for evaluation.")
 
     X_pool, y_pool = get_split(prep, split)
     try:
@@ -276,14 +255,8 @@ def run_experiment(
         if hasattr(prep, f"smiles_{s}")
     ]
 
-    if any(
-        groups[a] & groups[b]
-        for a in range(len(groups))
-        for b in range(a + 1, len(groups))
-    ):
-        raise ValueError(
-            "Canonical SMILES overlap across data splits."
-        )
+    if any(not left.isdisjoint(right) for left, right in combinations(groups, 2)):
+        raise ValueError("Canonical SMILES overlap across data splits.")
 
     smiles_pool = getattr(prep, f"smiles_{split}", None)
 
@@ -291,9 +264,7 @@ def run_experiment(
         len(smiles_pool) != len(X_pool)
         or len(set(smiles_pool)) != len(X_pool)
     ):
-        raise ValueError(
-            "The pool must have one row per canonical molecule."
-        )
+        raise ValueError("The pool must have one row per canonical molecule.")
 
     factories = {}
 
@@ -368,6 +339,7 @@ def run_experiment(
         results[n] = {name: {} for name in methods}
         for trial in range(n_trials):
             seed = int(base_seed) + trial
+            # All methods receive the same initial molecules in this trial.
             initial = np.random.default_rng(seed).permutation(len(X_pool))[:n]
             if verbose:
                 print(f"Initial size: {n} | Trial: {trial + 1}/{n_trials}")
@@ -398,17 +370,18 @@ def warning_counts(record):
 
 
 def summarize_and_plot(results, prep, split, total_budget):
+    """Plot best observed pCMC and report acquisition diagnostics."""
     _, y_pool = get_split(prep, split)
     smiles_pool = getattr(prep, f"smiles_{split}", None)
 
     if smiles_pool is not None:
         smiles_pool = np.asarray(smiles_pool)
 
+    # The largest starting set leaves the fewest adaptive queries.
     common_steps = total_budget - max(results)
+    optimum = y_pool.max()
     for n_initial, records in results.items():
-        evaluation_counts = np.arange(
-            n_initial, total_budget + 1
-        )
+        evaluation_counts = np.arange(n_initial, total_budget + 1)
 
         plt.figure()
         print(f"\nInitial observations: {n_initial}")
@@ -418,16 +391,12 @@ def summarize_and_plot(results, prep, split, total_budget):
             regrets = np.asarray(record["regret"])
 
             if histories.shape[1] != len(evaluation_counts):
-                raise ValueError(
-                    "Recorded history does not match the budget."
-                )
+                raise ValueError("Recorded history does not match the budget.")
 
             mean_history = histories.mean(axis=0)
             std_history = histories.std(axis=0)
 
-            plt.plot(
-                evaluation_counts, mean_history, label=name
-            )
+            plt.plot(evaluation_counts, mean_history, label=name)
             plt.fill_between(
                 evaluation_counts,
                 mean_history - std_history,
@@ -436,72 +405,36 @@ def summarize_and_plot(results, prep, split, total_budget):
             )
 
             print(f"\n{name}")
-            print(
-                f"Mean final best pCMC: "
-                f"{mean_history[-1]:.4f}"
-            )
-            print(
-                f"Final best pCMC SD: "
-                f"{std_history[-1]:.4f}"
-            )
-            print(
-                f"Mean final simple regret: "
-                f"{regrets[:, -1].mean():.4f}"
-            )
-
+            print(f"Mean final best pCMC: {mean_history[-1]:.4f}")
+            print(f"Final best pCMC SD: {std_history[-1]:.4f}")
+            print(f"Mean final simple regret: {regrets[:, -1].mean():.4f}")
             print(f"Mean regret after {common_steps} adaptive queries: "
                   f"{regrets[:, common_steps].mean():.4f}")
             print("Mean repeated fingerprints:", np.mean(record["repeated_fingerprints"]))
             print("Mean total acquisition seconds:",
                   np.mean([sum(t) for t in record["acquisition_seconds"]]))
+
             if name != "Random search":
+                counts = warning_counts(record)
+                cumulative = [np.sum(t) for t in record["seconds"]]
                 print("Mean tied EI steps:", np.mean(record["tied_ei_steps"]))
-                print("Warnings by parameter:", warning_counts(record))
-                cumulative = [
-                    np.sum(t) for t in record["seconds"]
-                ]
+                print("Warnings by parameter:", counts)
+                print(f"Mean cumulative online fit/predict time per trial: "
+                      f"{np.mean(cumulative):.4f} s")
+                print(f"Mean all-zero EI steps per trial: "
+                      f"{np.mean(record['zero_ei_steps']):.2f}")
+                print(f"Captured fitting warnings: {sum(counts.values())}")
 
-                print(
-                    "Mean cumulative online fit/predict time per trial: "
-                    f"{np.mean(cumulative):.4f} s"
-                )
-                print(
-                    "Mean all-zero EI steps per trial: "
-                    f"{np.mean(record['zero_ei_steps']):.2f}"
-                )
-
-                n_warnings = sum(
-                    len(fit["warnings"])
-                    for trial_log in record["fit_log"]
-                    for fit in trial_log
-                )
-                print(
-                    f"Captured fitting warnings: {n_warnings}"
-                )
-
-            best_trial = int(
-                np.argmax(histories[:, -1])
-            )
+            best_trial = np.argmax(histories[:, -1])
             best_index = record["best_index"][best_trial]
-
-            print(
-                f"Best pCMC across trials: "
-                f"{y_pool[best_index]:.4f}"
-            )
-
+            print(f"Best pCMC across trials: {y_pool[best_index]:.4f}")
             if smiles_pool is not None:
-                print(
-                    f"Best molecule (SMILES): "
-                    f"{smiles_pool[best_index]}"
-                )
+                print(f"Best molecule (SMILES): {smiles_pool[best_index]}")
             else:
-                print(
-                    f"Best molecule (pool index): "
-                    f"{best_index}"
-                )
+                print(f"Best molecule (pool index): {best_index}")
 
         plt.axhline(
-            np.max(y_pool),
+            optimum,
             color="black",
             linestyle="--",
             label="Pool optimum",
