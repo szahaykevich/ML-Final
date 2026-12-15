@@ -25,7 +25,7 @@ def compare_rankings(model, data, experiments, seed=42):
                 start = selected[:n]
                 pool = np.setdiff1d(np.arange(len(y)), start)
                 mu, std = predict(model, X[start], y[start], X[pool])
-                ei = expected_improvement(mu, std, y[start], settings["xi"])
+                ei = expected_improvement(mu, std, y[start], settings["xi"], log=True)
                 rankings = {
                     "Frozen CNP EI": ei,
                     "Supervised MLP": supervised[pool],

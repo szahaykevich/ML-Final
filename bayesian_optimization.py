@@ -1,8 +1,13 @@
+"""Bayesian optimization over a finite molecular candidate pool.
 
+Molecular GP baselines follow Griffiths et al., GAUCHE (2023), arXiv:2212.04450.
+For small EI use the log-domain approach of Ament et al. (2023), arXiv:2310.20708.
+"""
 
-"""Bayesian optimization over a finite molecular candidate pool."""
-
+from collections import Counter
 import time
+import re
+from scipy.special import erfcx
 import warnings
 
 import matplotlib.pyplot as plt
@@ -24,12 +29,33 @@ BASE_SEED = 0
 INCLUDE_HISTORICAL_GP = True
 
 
-def expected_improvement(mu, sigma, y_observed, xi=0.01):
-    """Gaussian EI for maximizing pCMC. sigma is standard deviation."""
-    mu = np.asarray(mu, dtype=float).reshape(-1)
-    sigma = np.asarray(sigma, dtype=float).reshape(-1)
-    y_observed = np.asarray(y_observed, dtype=float).reshape(-1)
+def _vector(values):
+    """Accept one value per candidate, including column vectors."""
+    array = np.asarray(values, dtype=float)
+    if array.ndim == 2 and array.shape[1] == 1:
+        array = array[:, 0]
+    if array.ndim != 1 or not array.size:
+        raise ValueError("Expected a nonempty vector or single column.")
+    return array
 
+
+def _integer(value, minimum=0):
+    """Validate counts and seeds before sampling."""
+    return (isinstance(value, (int, np.integer)) and
+            not isinstance(value, bool) and value >= minimum)
+
+
+def _margin(xi):
+    """Validate the scalar improvement threshold."""
+    if not isinstance(xi, (float, np.floating)) and not _integer(xi):
+        raise ValueError("Expected a numeric EI margin.")
+    if not np.isfinite(xi) or xi < 0:
+        raise ValueError("EI margin must be finite and nonnegative.")
+
+
+def expected_improvement(mu, sigma, y_observed, xi=XI, *, log=False):
+    """Return EI for maximizing measured pCMC, optionally on a log scale."""
+    mu, sigma, y_observed = map(_vector, (mu, sigma, y_observed))
     if mu.shape != sigma.shape:
         raise ValueError(
             "Prediction means and standard deviations must align."
@@ -48,8 +74,7 @@ def expected_improvement(mu, sigma, y_observed, xi=0.01):
             "Provide nonnegative SDs and at least one observation."
         )
 
-    if not np.isfinite(xi) or xi < 0:
-        raise ValueError("xi must be finite and nonnegative.")
+    _margin(xi)
 
     improvement = mu - np.max(y_observed) - xi
 
@@ -64,16 +89,28 @@ def expected_improvement(mu, sigma, y_observed, xi=0.01):
         + sigma[positive] * norm.pdf(z)
     )
 
-    return np.maximum(ei, 0.0)
+    ei = np.maximum(ei, 0.0)
+    if not log:
+        return ei
+
+    # Avoid subtracting two tiny normal tail probabilities.
+    with np.errstate(divide="ignore"):
+        scores = np.log(ei)
+    tail = positive & (improvement < -6 * sigma)
+    t = -improvement[tail] / sigma[tail]
+    correction = np.empty_like(t)
+    moderate = t < 1e4
+    u = t[moderate]
+    correction[moderate] = np.log1p(-u * np.sqrt(np.pi / 2) * erfcx(u / np.sqrt(2)))
+    correction[~moderate] = -2 * np.log(t[~moderate])
+    scores[tail] = np.log(sigma[tail]) + norm.logpdf(t) + correction
+    return scores
 
 
 def get_split(prep, split):
-    X = np.asarray(
-        getattr(prep, f"X_{split}"), dtype=float
-    )
-    y = np.asarray(
-        getattr(prep, f"y_{split}"), dtype=float
-    ).reshape(-1)
+    """Check a molecular pool before selecting candidates."""
+    X = np.asarray(getattr(prep, f"X_{split}"), dtype=float)
+    y = _vector(getattr(prep, f"y_{split}"))
 
     if (
         X.ndim != 2
@@ -101,6 +138,73 @@ def get_split(prep, split):
         )
 
     return X, y
+
+
+def _gp_prediction(gp, X, y, candidates, uncertainty):
+    """Fit a GP and capture its kernel, likelihood and warnings."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ConvergenceWarning)
+        start = time.perf_counter()
+        gp.fit(X, y)
+        if uncertainty == "latent":
+            mean, std = predict_latent(gp, candidates)
+        else:
+            mean, std = gp.predict(candidates, return_std=True)
+        elapsed = time.perf_counter() - start
+    return mean, std, elapsed, {
+        "kernel": str(gp.kernel_),
+        "log_marginal_likelihood": float(gp.log_marginal_likelihood_value_),
+        "warnings": [str(w.message) for w in caught],
+    }
+
+
+def _acquire(mean, std, observed, remaining, xi, rng):
+    """Maximize log EI with seeded tie breaking."""
+    scores = expected_improvement(mean, std, observed, xi, log=True)
+    if scores.size != remaining.size or np.isnan(scores).any() or np.isposinf(scores).any():
+        raise ValueError("Invalid acquisition scores or candidate count.")
+    best = scores.max()
+    tied = remaining[scores == best]
+    return int(rng.choice(tied)), int(np.isneginf(best)), int(len(tied) > 1)
+
+
+def _trial(name, initial, budget, X, y, rng, predict_fn, xi, verbose):
+    """Run one method without exposing unqueried labels to its predictor."""
+    chosen = np.empty(budget, dtype=int)
+    chosen[:len(initial)] = initial
+    available = np.ones(len(X), dtype=bool)
+    available[initial] = False
+    fits, seconds, acquisition = [], [], []
+    zeros = ties = 0
+    for n in range(len(initial), budget):
+        start = time.perf_counter()
+        remaining = np.flatnonzero(available)
+        if predict_fn is None:
+            index = int(rng.choice(remaining))
+        else:
+            seen = chosen[:n]
+            observed = y[seen]
+            mean, std, elapsed, info = predict_fn(X[seen], observed, X[remaining])
+            index, zero, tie = _acquire(mean, std, observed, remaining, xi, rng)
+            seconds.append(elapsed)
+            fits.append(dict(info, evaluated_pool_molecules=n))
+            zeros += zero
+            ties += tie
+        chosen[n] = index
+        available[index] = False
+        acquisition.append(time.perf_counter() - start)
+        if verbose:
+            print(f"  {name} | observation {n + 1}/{budget}", flush=True)
+
+    # Reveal the full trajectory only for retrospective scoring.
+    values = y[chosen]
+    history = np.maximum.accumulate(values)[len(initial) - 1:]
+    unique = len({row.tobytes() for row in X[chosen]})
+    return dict(indices=chosen, history=history, regret=y.max() - history,
+                best_index=int(chosen[np.argmax(values)]), fit_log=fits,
+                seconds=np.asarray(seconds), acquisition_seconds=np.asarray(acquisition),
+                zero_ei_steps=zeros, tied_ei_steps=ties,
+                repeated_fingerprints=len(chosen) - unique)
 
 
 def run_experiment(
@@ -150,28 +254,20 @@ def run_experiment(
         )
 
     X_pool, y_pool = get_split(prep, split)
-    initial_sizes = tuple(initial_sizes)
-
-    if (
-        not initial_sizes
-        or min(initial_sizes) < 1
-        or max(initial_sizes) > total_budget
-        or total_budget > len(X_pool)
-        or len(set(initial_sizes)) != len(initial_sizes)
-    ):
-        raise ValueError(
-            "Initial sizes and total budget must fit the pool."
-        )
-
-    if (
-        n_trials < 1
-        or restarts < 0
-        or not np.isfinite(xi)
-        or xi < 0
-    ):
-        raise ValueError(
-            "Invalid trial count, restart count, or EI margin."
-        )
+    try:
+        initial_sizes = tuple(initial_sizes)
+    except TypeError as exc:
+        raise ValueError("Provide a sequence of initial sizes.") from exc
+    if not _integer(total_budget, 1) or total_budget > len(X_pool):
+        raise ValueError("Budget must be a positive integer within the pool.")
+    if (not initial_sizes or not all(_integer(n, 1) and n <= total_budget for n in initial_sizes)
+            or len(set(initial_sizes)) != len(initial_sizes)):
+        raise ValueError("Use distinct positive integer initial sizes within the budget.")
+    if not _integer(n_trials, 1) or not _integer(restarts) or not _integer(base_seed):
+        raise ValueError("Invalid trial count, restart count or seed.")
+    if int(base_seed) + int(n_trials) + 41 >= 2**32:
+        raise ValueError("GP trial seeds exceed the supported range.")
+    _margin(xi)
 
     # Check molecule identity across available splits.
     groups = [
@@ -238,249 +334,67 @@ def run_experiment(
         "CNP": 6,
     }
 
-    keys = (
-        "history",
-        "regret",
-        "seconds",
-        "best_index",
-        "indices",
-        "seed",
-        "fit_log",
-        "zero_ei_steps",
-        "tied_ei_steps",
-    )
-
-    results = {}
-
-    # Retrospective scoring only; never passed to acquisition.
-    true_optimum = float(np.max(y_pool))
-
-    for n_initial in initial_sizes:
-        results[n_initial] = {
-            name: {key: [] for key in keys}
-            for name in methods
+    def cnp_prediction(X, y, candidates):
+        """Condition the fixed CNP on the observations so far."""
+        start = time.perf_counter()
+        mean, std = predict_cnp(cnp_model, X, y, candidates)
+        return mean, std, time.perf_counter() - start, {
+            "kernel": None, "log_marginal_likelihood": None, "warnings": []
         }
 
+    def gp_predictor(name, seed):
+        """Build a fresh GP per trial and reuse its historical input buffers."""
+        gp = factories[name](n_restarts_optimizer=restarts, random_state=42 + seed)
+        historical = name.endswith("(historical)")
+        if historical:
+            offset = len(y_train)
+            features = np.empty((offset + total_budget, X_pool.shape[1]))
+            labels = np.empty(offset + total_budget)
+            features[:offset], labels[:offset] = X_train, y_train
+        elif fixed_pool_noise:
+            gp.kernel.set_params(k2__noise_level_bounds="fixed")
+
+        def predict(X, y, candidates):
+            """Append queried molecules to the historical rows, when enabled."""
+            if historical:
+                end = offset + len(y)
+                features[offset:end], labels[offset:end] = X, y
+                X, y = features[:end], labels[:end]
+            return _gp_prediction(gp, X, y, candidates, gp_uncertainty)
+        return predict
+
+    results = {}
+    for n in initial_sizes:
+        results[n] = {name: {} for name in methods}
         for trial in range(n_trials):
-            print(
-                f"\nInitial size: {n_initial} | Trial: {trial + 1}/{n_trials}",
-                flush=True
-            )
-
-            trial_seed = base_seed + trial
-
-            initial_rng = np.random.default_rng(trial_seed)
-            initial_indices = initial_rng.permutation(
-                len(X_pool)
-            )[:n_initial]
-
-            method_rng = {
-                name: np.random.default_rng(
-                    np.random.SeedSequence(
-                        [trial_seed, seed_codes[name]]
-                    )
-                )
-                for name in methods
-            }
-
-            # Every method starts with exactly the same observations.
-            indices_by_method = {
-                name: initial_indices.copy()
-                for name in methods
-            }
-            observed_y = {
-                name: y_pool[initial_indices].copy()
-                for name in methods
-            }
-            history = {
-                name: [float(np.max(observed_y[name]))]
-                for name in methods
-            }
-
-            timings = {name: [] for name in methods}
-            fit_log = {name: [] for name in methods}
-            zero_steps = {name: 0 for name in methods}
-            tie_steps = {name: 0 for name in methods}
-
-            # Fresh GP models per trial.
-            gp_models = {
-                name: factory().set_params(
-                    n_restarts_optimizer=restarts,
-                    random_state=42 + trial_seed,
-                )
-                for name, factory in factories.items()
-            }
-
-            # Optional stabilization when few labels are available to estimate noise.
-            if fixed_pool_noise:
-                for name, gp in gp_models.items():
-                    if not name.endswith("(historical)"):
-                        gp.kernel.set_params(k2__noise_level_bounds="fixed")
-
-            for step in range(total_budget - n_initial):
-                for name in methods:
-                    print(
-                        f"  {name} | Acquisition {step + 1}/"
-                        f"{total_budget - n_initial}",
-                        flush=True
-                    )
-
-                    indices = indices_by_method[name]
-                    y_observed = observed_y[name]
-
-                    remaining = np.setdiff1d(
-                        np.arange(len(X_pool)), indices
-                    )
-
-                    if name == "Random search":
-                        next_index = int(
-                            method_rng[name].choice(remaining)
-                        )
-
-                    else:
-                        if name == "CNP":
-                            start = time.perf_counter()
-
-                            # Raw pCMC labels; scaling is internal.
-                            # The CNP weights remain fixed.
-                            mu, sigma = predict_cnp(
-                                cnp_model,
-                                X_pool[indices],
-                                y_observed,
-                                X_pool[remaining],
-                            )
-
-                            elapsed = time.perf_counter() - start
-
-                            fit_log[name].append({
-                                "evaluated_pool_molecules": len(indices),
-                                "kernel": None,
-                                "log_marginal_likelihood": None,
-                                "warnings": [],
-                            })
-
-                        else:
-                            X_fit = X_pool[indices]
-                            y_fit = y_observed
-
-                            if name.endswith("(historical)"):
-                                X_fit = np.concatenate(
-                                    [X_train, X_fit], axis=0
-                                )
-                                y_fit = np.concatenate(
-                                    [y_train, y_fit]
-                                )
-
-                            gp = gp_models[name]
-
-                            with warnings.catch_warnings(
-                                record=True
-                            ) as caught:
-                                warnings.simplefilter(
-                                    "always", ConvergenceWarning
-                                )
-
-                                start = time.perf_counter()
-
-                                gp.fit(X_fit, y_fit)
-                                candidates = X_pool[remaining]
-                                if gp_uncertainty == "latent":
-                                    mu, sigma = predict_latent(gp, candidates)
-                                else:
-                                    mu, sigma = gp.predict(candidates, return_std=True)
-
-                                elapsed = (
-                                    time.perf_counter() - start
-                                )
-
-                            fit_log[name].append({
-                                "evaluated_pool_molecules": len(indices),
-                                "kernel": str(gp.kernel_),
-                                "log_marginal_likelihood": float(
-                                    gp.log_marginal_likelihood_value_
-                                ),
-                                "warnings": [
-                                    str(w.message) for w in caught
-                                ],
-                            })
-
-                        timings[name].append(elapsed)
-                        print(f"    Fit/prediction completed in {elapsed:.2f}s", flush=True)
-
-                        mu = np.asarray(mu).reshape(-1)
-                        sigma = np.asarray(sigma).reshape(-1)
-
-                        if (
-                            len(mu) != len(remaining)
-                            or len(sigma) != len(remaining)
-                        ):
-                            raise ValueError(
-                                f"Prediction length mismatch for {name}."
-                            )
-
-                        # Best queried molecule within this candidate pool.
-                        ei = expected_improvement(
-                            mu, sigma, y_observed, xi
-                        )
-
-                        if not np.isfinite(ei).all():
-                            raise ValueError(
-                                f"Nonfinite EI values for {name}."
-                            )
-
-                        best_ei = np.max(ei)
-                        tied = remaining[ei == best_ei]
-
-                        zero_steps[name] += int(best_ei == 0.0)
-                        tie_steps[name] += int(len(tied) > 1)
-
-                        # Includes uniform fallback when all EI values are zero.
-                        next_index = int(
-                            method_rng[name].choice(tied)
-                        )
-
-                    # Reveal only the selected candidate's pCMC.
-                    next_y = float(y_pool[next_index])
-
-                    indices_by_method[name] = np.append(
-                        indices, next_index
-                    )
-                    observed_y[name] = np.append(
-                        y_observed, next_y
-                    )
-                    history[name].append(
-                        float(np.max(observed_y[name]))
-                    )
-
-            for name in methods:
-                record = results[n_initial][name]
-                values = np.asarray(history[name])
-                indices = indices_by_method[name]
-
-                best_index = int(
-                    indices[np.argmax(observed_y[name])]
-                )
-
-                record["history"].append(values)
-                record["regret"].append(true_optimum - values)
-                record["seconds"].append(
-                    np.asarray(timings[name])
-                )
-                record["best_index"].append(best_index)
-                record["indices"].append(indices.copy())
-                record["seed"].append(trial_seed)
-                record["fit_log"].append(fit_log[name])
-                record["zero_ei_steps"].append(zero_steps[name])
-                record["tied_ei_steps"].append(tie_steps[name])
-
+            seed = int(base_seed) + trial
+            initial = np.random.default_rng(seed).permutation(len(X_pool))[:n]
             if verbose:
-                print(
-                    f"Initial observations: {n_initial} | "
-                    f"Trial: {trial + 1}/{n_trials}",
-                    flush=True,
-                )
-
+                print(f"Initial size: {n} | Trial: {trial + 1}/{n_trials}")
+            for name in methods:
+                rng = np.random.default_rng(np.random.SeedSequence([seed, seed_codes[name]]))
+                predictor = None
+                if name in factories:
+                    predictor = gp_predictor(name, seed)
+                elif name == "CNP":
+                    predictor = cnp_prediction
+                record = _trial(name, initial, total_budget, X_pool, y_pool, rng,
+                                predictor, xi, verbose)
+                record["seed"] = seed
+                for key, value in record.items():
+                    results[n][name].setdefault(key, []).append(value)
     return results
+
+
+def warning_counts(record):
+    """Count optimizer warnings by kernel parameter and bound."""
+    counts = Counter()
+    for trial in record["fit_log"]:
+        for fit in trial:
+            for message in fit["warnings"]:
+                match = re.search(r"parameter (\S+).*?(lower|upper) bound", message)
+                counts[" ".join(match.groups()) if match else message] += 1
+    return dict(counts)
 
 
 def summarize_and_plot(results, prep, split, total_budget):
@@ -490,6 +404,7 @@ def summarize_and_plot(results, prep, split, total_budget):
     if smiles_pool is not None:
         smiles_pool = np.asarray(smiles_pool)
 
+    common_steps = total_budget - max(results)
     for n_initial, records in results.items():
         evaluation_counts = np.arange(
             n_initial, total_budget + 1
@@ -534,7 +449,14 @@ def summarize_and_plot(results, prep, split, total_budget):
                 f"{regrets[:, -1].mean():.4f}"
             )
 
+            print(f"Mean regret after {common_steps} adaptive queries: "
+                  f"{regrets[:, common_steps].mean():.4f}")
+            print("Mean repeated fingerprints:", np.mean(record["repeated_fingerprints"]))
+            print("Mean total acquisition seconds:",
+                  np.mean([sum(t) for t in record["acquisition_seconds"]]))
             if name != "Random search":
+                print("Mean tied EI steps:", np.mean(record["tied_ei_steps"]))
+                print("Warnings by parameter:", warning_counts(record))
                 cumulative = [
                     np.sum(t) for t in record["seconds"]
                 ]
